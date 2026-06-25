@@ -17,6 +17,7 @@ import com.jetbrains.toolbox.api.localization.LocalizableString
 import com.jetbrains.toolbox.api.localization.LocalizableStringFactory
 import com.jetbrains.toolbox.api.remoteDev.ProviderVisibilityState
 import com.jetbrains.toolbox.api.remoteDev.RemoteProvider
+import com.jetbrains.toolbox.api.ui.ToolboxUi
 import com.jetbrains.toolbox.api.ui.actions.ActionDescription
 import com.jetbrains.toolbox.api.ui.actions.RunnableActionDescription
 import com.jetbrains.toolbox.api.ui.components.UiPage
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import com.redhat.devtools.toolbox.environment.DevSpacesRemoteEnvironment
+import com.redhat.devtools.toolbox.openshift.OpenShiftClientFactory
 import java.net.URI
 
 /**
@@ -38,7 +40,10 @@ class DevSpacesRemoteProvider(
     val repository: EnvironmentRepository,
     val localizableStringFactory: LocalizableStringFactory,
     val logger: Logger,
-    val coroutineScope: CoroutineScope
+    val coroutineScope: CoroutineScope,
+    private val clientFactory: OpenShiftClientFactory,
+    private val settings: DevSpacesSettings,
+    private val toolboxUi: ToolboxUi
 ) : RemoteProvider("Dev Spaces") {
 
     override val iconResource: ImageResource = jvmResourceReader().image("/icon.svg")
@@ -47,21 +52,41 @@ class DevSpacesRemoteProvider(
     override val loadingEnvironmentsDescription: LocalizableString = localizableStringFactory.ptrl("Loading the Workspaces list...\r\n\r\n" +
             "If the list does not load within a few seconds -\r\n" +
             "make sure you are logged in to the correct cluster\r\n" +
-            "by running the 'oc login ...' command in the terminal.")
+            "(run 'oc login ...' in the terminal), and that the right\r\n" +
+            "context is selected via 'Select cluster context…'.")
 
     override val environments: StateFlow<LoadableState<List<DevSpacesRemoteEnvironment>>> =
         repository.environments
 
+    private val selectContextAction = object : RunnableActionDescription {
+        override val label = localizableStringFactory.pnotr("Select cluster context…")
+        override fun run() {
+            toolboxUi.showUiPage(
+                ContextSettingsPage(
+                    clientFactory = clientFactory,
+                    settings = settings,
+                    localizableStringFactory = localizableStringFactory,
+                    coroutineScope = coroutineScope,
+                    logger = logger,
+                    onContextChanged = { repository.onContextChanged() }
+                )
+            )
+        }
+    }
+
     override val additionalPluginActions: StateFlow<List<ActionDescription>> =
         repository.currentUserOnly.map { onlyMine ->
-            listOf(object : RunnableActionDescription {
-                override val label = localizableStringFactory.pnotr(
-                    if (onlyMine) "Show all workspaces" else "Show only my workspaces"
-                )
-                override fun run() {
-                    repository.currentUserOnly.value = !repository.currentUserOnly.value
-                }
-            })
+            listOf(
+                object : RunnableActionDescription {
+                    override val label = localizableStringFactory.pnotr(
+                        if (onlyMine) "Show all workspaces" else "Show only my workspaces"
+                    )
+                    override fun run() {
+                        repository.currentUserOnly.value = !repository.currentUserOnly.value
+                    }
+                },
+                selectContextAction
+            )
         }.stateIn(coroutineScope, SharingStarted.Eagerly, emptyList())
 
     override val canCreateNewEnvironments: Boolean = false

@@ -11,11 +11,13 @@
  */
 package com.redhat.devtools.toolbox
 
+import com.jetbrains.toolbox.api.core.PluginSettingsStore
 import com.jetbrains.toolbox.api.core.ServiceLocator
 import com.jetbrains.toolbox.api.core.diagnostics.Logger
 import com.jetbrains.toolbox.api.localization.LocalizableStringFactory
 import com.jetbrains.toolbox.api.remoteDev.RemoteDevExtension
 import com.jetbrains.toolbox.api.remoteDev.RemoteProvider
+import com.jetbrains.toolbox.api.ui.ToolboxUi
 import kotlinx.coroutines.CoroutineScope
 import com.redhat.devtools.toolbox.datasource.EnvironmentDataSource
 import com.redhat.devtools.toolbox.datasource.DevWorkspacesDataSource
@@ -38,8 +40,13 @@ class DevSpacesRemoteDevExtension : RemoteDevExtension {
         val logger = serviceLocator.getService(Logger::class.java)
         val coroutineScope = serviceLocator.getService(CoroutineScope::class.java)
         val localizableStringFactory = serviceLocator.getService(LocalizableStringFactory::class.java)
+        val toolboxUi = serviceLocator.getService(ToolboxUi::class.java)
+        val settings = DevSpacesSettings(serviceLocator.getService(PluginSettingsStore::class.java))
 
-        val clientFactory = OpenShiftClientFactory(logger)
+        // Build clients against the user-pinned context (falls back to the
+        // kubeconfig current context when none is selected). Read lazily so a
+        // change in the settings takes effect on the next client created.
+        val clientFactory = OpenShiftClientFactory(logger) { settings.openShiftContext }
 
         // Single data source, swap implementation as needed
         val dataSource = createDataSource(logger, clientFactory)
@@ -57,7 +64,15 @@ class DevSpacesRemoteDevExtension : RemoteDevExtension {
         repository.startPolling()
 
         logger.info("DevSpacesRemoteProvider initialized with ${dataSource::class.simpleName}")
-        return DevSpacesRemoteProvider(repository, localizableStringFactory, logger, coroutineScope)
+        return DevSpacesRemoteProvider(
+            repository,
+            localizableStringFactory,
+            logger,
+            coroutineScope,
+            clientFactory,
+            settings,
+            toolboxUi
+        )
     }
 
     private fun createDataSource(logger: Logger, clientFactory: OpenShiftClientFactory): EnvironmentDataSource {

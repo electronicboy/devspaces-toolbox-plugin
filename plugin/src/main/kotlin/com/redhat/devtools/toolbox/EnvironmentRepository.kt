@@ -139,6 +139,21 @@ class EnvironmentRepository(
     }
 
     /**
+     * Reacts to the user selecting a different OpenShift context in the settings.
+     *
+     * The previously resolved username and cached environments belong to the old
+     * cluster, so they are discarded and the list is reloaded from scratch.
+     */
+    fun onContextChanged() {
+        coroutineScope.launch(CoroutineName("EnvironmentRepository-ContextChange")) {
+            currentUsername = null
+            environmentCache.clear()
+            _allEnvironments.value = LoadableState.Loading
+            refreshEnvironments()
+        }
+    }
+
+    /**
      * Manually update a specific environment's state.
      * Useful for health check results, error reporting, etc.
      */

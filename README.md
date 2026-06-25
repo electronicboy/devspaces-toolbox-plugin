@@ -6,6 +6,13 @@ Plugin for JetBrains Toolbox enables local desktop development experience with t
 
 <img width="486" height="746" alt="image" src="https://github.com/user-attachments/assets/84e1983c-2508-4318-a7a6-dc0d4e11d787" />
 
+## Selecting the cluster context
+By default the plugin talks to the cluster using your kubeconfig's current context. Because that context changes whenever you run `oc login` / `kubectl config use-context`, you can pin a specific context instead:
+
+1. Open the plugin's actions menu and choose **Select cluster context…**.
+2. Pick a context from the dropdown. The choice is applied immediately, persisted across restarts, and the workspace list reloads against the selected cluster.
+3. Choose **System current context** to clear the pin and go back to following the kubeconfig's current context.
+
 ## Developing
 Edit-run loop:
 1. Run `./gradlew installPlugin` to build the plugin and install it directly to Toolbox.

@@ -126,6 +126,12 @@ class DevSpacesRemoteEnvironment(
     override fun beforeConnection() {
         logger.info("Running before connection hook for environment: ${initialConfig.id}")
 
+        // A previous connection attempt may have left a port forward bound (e.g. the hook
+        // succeeded but a later step in the connection failed and Toolbox retried this hook
+        // without calling afterDisconnect first). Release it before binding the same local
+        // port again, otherwise the retry fails with "Address already in use".
+        closePortForward()
+
         val namespace = _currentConfig.tags["namespace"]
             ?: throw IllegalStateException("Namespace not found in environment config")
         val workspaceName = _currentConfig.name.value
@@ -174,7 +180,20 @@ class DevSpacesRemoteEnvironment(
             PortAllocator.save(initialConfig.id, activePortForward!!.localPort)
         }
 
-        logger.info("Port forward established: localhost:${activePortForward?.localPort} -> pod:${_currentConfig.port}")
+        val localPort = activePortForward!!.localPort
+        logger.info("Port forward established: localhost:$localPort -> pod:${_currentConfig.port}")
+
+        // The local socket above is ready as soon as portForward() returns, but the relay to the
+        // pod is wired up asynchronously and isn't guaranteed to be live yet. Connecting through it
+        // too early (e.g. the SSH client right after this hook returns) can get an immediate
+        // "Connection refused" even though the target sshd has been up for a while. Confirm the
+        // tunnel actually accepts a connection before handing the port to Toolbox.
+        try {
+            waitForPortForwardReady(localPort)
+        } catch (e: IllegalStateException) {
+            closePortForward()
+            throw e
+        }
 
 
         // Read SSH credentials from container if not cached
@@ -189,6 +208,35 @@ class DevSpacesRemoteEnvironment(
                 logger.error("Failed to fetch SSH credentials from container for workspace: $workspaceName")
             }
         }
+    }
+
+    /**
+     * Blocks until the local port-forward is actually relaying traffic to a live sshd, or throws
+     * once [timeoutMs] has elapsed. A bare TCP connect isn't a strong enough signal: fabric8's
+     * local listening socket accepts connections immediately regardless of whether the tunnel to
+     * the pod is wired up yet, so a successful connect() can still be followed by the remote side
+     * refusing the actual proxied connection. Reading the SSH identification banner that a real
+     * sshd sends immediately on connect (RFC 4253 4.2) proves the whole path is live end-to-end.
+     */
+    private fun waitForPortForwardReady(port: Int, timeoutMs: Long = 5000, retryDelayMs: Long = 200) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastError: java.io.IOException? = null
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                java.net.Socket().use { socket ->
+                    socket.connect(java.net.InetSocketAddress("localhost", port), 500)
+                    socket.soTimeout = 1000
+                    if (socket.getInputStream().read() == -1) {
+                        throw java.io.IOException("Port forward closed the connection before sending the SSH banner")
+                    }
+                }
+                return
+            } catch (e: java.io.IOException) {
+                lastError = e
+                Thread.sleep(retryDelayMs)
+            }
+        }
+        throw IllegalStateException("Port forward on localhost:$port did not become ready in time", lastError)
     }
 
     private fun fetchSshKeyFromContainer(

@@ -25,6 +25,7 @@ import com.jetbrains.toolbox.platform.image.ImageResource
 import com.jetbrains.toolbox.platform.image.image
 import com.jetbrains.toolbox.platform.resource.jvm.jvmResourceReader
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -74,9 +75,29 @@ class DevSpacesRemoteProvider(
         }
     }
 
+    private val refreshAction = object : RunnableActionDescription {
+        override val label = localizableStringFactory.pnotr("Refresh workspaces")
+        override fun run() {
+            repository.refresh()
+            // The list itself updates reactively; show a snackbar so the click has
+            // immediate, visible acknowledgement (the fetch is otherwise silent).
+            coroutineScope.launch {
+                runCatching {
+                    toolboxUi.showSnackbar(
+                        "devspaces-refresh",
+                        localizableStringFactory.pnotr("Refreshing workspaces…"),
+                        localizableStringFactory.pnotr("Fetching the latest list from the cluster."),
+                        localizableStringFactory.pnotr("Dismiss")
+                    )
+                }
+            }
+        }
+    }
+
     override val additionalPluginActions: StateFlow<List<ActionDescription>> =
         repository.currentUserOnly.map { onlyMine ->
             listOf(
+                refreshAction,
                 object : RunnableActionDescription {
                     override val label = localizableStringFactory.pnotr(
                         if (onlyMine) "Show all workspaces" else "Show only my workspaces"

@@ -21,6 +21,7 @@ import com.jetbrains.toolbox.api.remoteDev.environments.EnvironmentContentsView
 import com.jetbrains.toolbox.api.remoteDev.states.EnvironmentDescription
 import com.jetbrains.toolbox.api.remoteDev.states.RemoteEnvironmentState
 import com.jetbrains.toolbox.api.remoteDev.states.StandardRemoteEnvironmentState
+import com.redhat.devtools.toolbox.openshift.DevWorkspace
 import com.redhat.devtools.toolbox.openshift.DevWorkspaces
 import com.redhat.devtools.toolbox.openshift.OpenShiftClientFactory
 import io.fabric8.kubernetes.client.LocalPortForward
@@ -44,11 +45,17 @@ class DevSpacesRemoteEnvironment(
 
     // Mutable internal state
     private var _currentConfig: EnvironmentConfig = initialConfig
-    private val _state = MutableStateFlow<RemoteEnvironmentState>(StandardRemoteEnvironmentState.Active)
+    private val _state = MutableStateFlow(stateForPhase(initialConfig.tags["phase"]))
     private val _description = MutableStateFlow<EnvironmentDescription>(
         EnvironmentDescription.General(initialConfig.description?.let { localizableStringFactory.ptrl(it) })
     )
     private var _visible: Boolean = false
+
+    // While a connection is being established we drive state/description with live
+    // progress ("Starting workspace…", "Waiting for SSH…"). The periodic list refresh
+    // must not overwrite that feedback mid-connection, so it is suppressed while true.
+    @Volatile
+    private var connecting = false
 
     private val _connectionRequest = MutableStateFlow(false)
 
@@ -104,9 +111,19 @@ class DevSpacesRemoteEnvironment(
     fun updateConfig(newConfig: EnvironmentConfig) {
         require(newConfig.id == initialConfig.id) { logger.info("Cannot change environment ID for ${initialConfig.id}") }
         _currentConfig = newConfig
+        // Don't stomp on the live connection progress with a periodic phase refresh.
+        if (connecting) return
+        _state.update { stateForPhase(newConfig.tags["phase"]) }
         _description.update {
             EnvironmentDescription.General(newConfig.description?.let { localizableStringFactory.ptrl(it) })
         }
+    }
+
+    /** Surfaces a step of the connection flow as the environment's live status. */
+    private fun progress(message: String) {
+        logger.info("Connection progress for ${initialConfig.id}: $message")
+        _state.update { StandardRemoteEnvironmentState.Activating }
+        _description.update { EnvironmentDescription.General(localizableStringFactory.ptrl(message)) }
     }
 
     /**
@@ -133,7 +150,7 @@ class DevSpacesRemoteEnvironment(
 
     /**
      * Runs [op], retrying a few times with linear backoff when it fails transiently (see
-     * [isTransient]). The cluster API can be intermittently slow/unreachable, and fabric8's
+     * [isTransient]). The cluster API here is intermittently slow/unreachable, and fabric8's
      * default per-call timeout is only ~10s, so a single blip would otherwise abort the whole
      * connection. Non-transient failures propagate immediately.
      */
@@ -146,6 +163,7 @@ class DevSpacesRemoteEnvironment(
                 lastError = e
                 if (!isTransient(e) || attempt == attempts) throw e
                 logger.warn("$what failed (attempt $attempt/$attempts), retrying: ${e.message}")
+                progress("$what — retrying (cluster API slow to respond)…")
                 Thread.sleep(baseDelayMs * attempt)
             }
         }
@@ -165,15 +183,16 @@ class DevSpacesRemoteEnvironment(
      * - start a workspace if needed
      * - forward a remote SSH port to a random local one, which is used by Toolbox
      * - fetch the SSH credentials from the workspace to pass to Toolbox
-     *
-     * The cluster API is reached several times here and can be intermittently slow, so the
-     * individual calls are wrapped in [withRetry]; a failure cleans up the port forward and, when
-     * it was a transient connectivity problem, is rethrown with an actionable message.
      */
     override fun beforeConnection() {
         logger.info("Running before connection hook for environment: ${initialConfig.id}")
 
+        // Drive the UI with live progress for the duration of the connection, and stop the
+        // periodic list refresh from overwriting it (see updateConfig). Cleared in `finally`.
+        connecting = true
         try {
+            progress("Connecting…")
+
             // A previous connection attempt may have left a port forward bound (e.g. the hook
             // succeeded but a later step in the connection failed and Toolbox retried this hook
             // without calling afterDisconnect first). Release it before binding the same local
@@ -193,6 +212,7 @@ class DevSpacesRemoteEnvironment(
 
             if (!workspace.running) {
                 logger.info("Workspace $workspaceName is not running (phase: ${workspace.phase}). Starting...")
+                progress("Starting workspace \"$workspaceName\" — this can take a few minutes…")
 
                 val started = runBlocking {
                     devWorkspaces.startAndWait(namespace, workspaceName, timeoutSeconds = 300)
@@ -206,6 +226,7 @@ class DevSpacesRemoteEnvironment(
             }
 
             // Establish port forwarding
+            progress("Establishing SSH tunnel to the workspace…")
             val pod = withRetry("Finding workspace pod") {
                 client.pods()
                     .inNamespace(namespace)
@@ -235,6 +256,7 @@ class DevSpacesRemoteEnvironment(
             // too early (e.g. the SSH client right after this hook returns) can get an immediate
             // "Connection refused" even though the target sshd has been up for a while. Confirm the
             // tunnel actually accepts a connection before handing the port to Toolbox.
+            progress("Waiting for the workspace SSH server…")
             try {
                 waitForPortForwardReady(localPort)
             } catch (e: IllegalStateException) {
@@ -244,6 +266,7 @@ class DevSpacesRemoteEnvironment(
 
             // Read SSH credentials from container if not cached
             if (SshCredentialsStore.get(initialConfig.id) == null) {
+                progress("Fetching SSH credentials…")
                 val sshKey = withRetry("Fetching SSH key") {
                     fetchSshKeyFromContainer(client, namespace, pod.metadata.name)
                 }
@@ -258,7 +281,21 @@ class DevSpacesRemoteEnvironment(
                     logger.error("Failed to fetch SSH credentials from container for workspace: $workspaceName")
                 }
             }
+
+            // The plugin's work is done. Toolbox now deploys its agent and starts the IDE
+            // backend over the tunnel — steps the plugin cannot observe — so reflect the
+            // workspace as running rather than freezing on a progress message that would
+            // otherwise stick (the periodic list refresh may not fire if the config is
+            // unchanged). If the IDE backend itself fails to come up, that surfaces in
+            // Toolbox's own connection UI, not here.
+            _state.update { StandardRemoteEnvironmentState.Active }
+            _description.update {
+                EnvironmentDescription.General(localizableStringFactory.ptrl(DevWorkspace.PHASE_RUNNING))
+            }
         } catch (e: Exception) {
+            // Surface the failure in the status; the thrown message is also shown by Toolbox.
+            // The next list refresh reconciles the state back to the workspace's real phase.
+            _state.update { StandardRemoteEnvironmentState.FailedToStart }
             // Never leave a half-open port forward behind — it would make the next attempt trip
             // over "Address already in use" or connect through a dead tunnel.
             closePortForward()
@@ -272,6 +309,8 @@ class DevSpacesRemoteEnvironment(
                 )
             }
             throw e
+        } finally {
+            connecting = false
         }
     }
 
@@ -375,6 +414,7 @@ class DevSpacesRemoteEnvironment(
 
     override fun afterDisconnect(isManual: Boolean) {
         logger.info("Running after disconnect hook for environment: ${initialConfig.id}")
+        connecting = false
         updateConnectionRequest(false)
         closePortForward()
     }
@@ -393,6 +433,23 @@ class DevSpacesRemoteEnvironment(
             activeClient = null
         } catch (e: Exception) {
             logger.debug("Error closing client: ${e.message}")
+        }
+    }
+
+    companion object {
+        /**
+         * Maps a DevWorkspace phase to the Toolbox status shown in the environments list,
+         * so a stopped/starting/failed workspace no longer misleadingly reads as "Active".
+         * Stopped maps to Hibernated (Toolbox still offers connect, which resumes it via
+         * [beforeConnection]); an unknown/empty phase falls back to Inactive.
+         */
+        private fun stateForPhase(phase: String?): RemoteEnvironmentState = when (phase) {
+            DevWorkspace.PHASE_RUNNING -> StandardRemoteEnvironmentState.Active
+            DevWorkspace.PHASE_STARTING -> StandardRemoteEnvironmentState.Activating
+            DevWorkspace.PHASE_STOPPING -> StandardRemoteEnvironmentState.Hibernating
+            DevWorkspace.PHASE_STOPPED -> StandardRemoteEnvironmentState.Hibernated
+            DevWorkspace.PHASE_FAILED -> StandardRemoteEnvironmentState.Failed
+            else -> StandardRemoteEnvironmentState.Inactive
         }
     }
 }

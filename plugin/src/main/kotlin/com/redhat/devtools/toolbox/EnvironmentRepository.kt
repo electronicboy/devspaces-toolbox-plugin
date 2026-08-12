@@ -139,6 +139,19 @@ class EnvironmentRepository(
     }
 
     /**
+     * Refreshes the environments list on demand, e.g. from a "Refresh" UI action.
+     *
+     * Unlike [onContextChanged] this keeps the resolved username and the environment
+     * cache, so it simply reconciles the current list with the remote (adding newly
+     * created workspaces and dropping deleted ones) without a full reload flicker.
+     */
+    fun refresh() {
+        coroutineScope.launch(CoroutineName("EnvironmentRepository-ManualRefresh")) {
+            refreshEnvironments()
+        }
+    }
+
+    /**
      * Reacts to the user selecting a different OpenShift context in the settings.
      *
      * The previously resolved username and cached environments belong to the old

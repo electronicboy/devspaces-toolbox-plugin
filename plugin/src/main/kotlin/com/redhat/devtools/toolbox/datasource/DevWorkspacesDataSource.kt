@@ -61,6 +61,9 @@ class DevWorkspacesDataSource(
                             },
                             tags = buildMap {
                                 put("namespace", workspace.namespace)
+                                // Phase drives the environment's status indicator in the UI
+                                // (Running/Stopped/Starting/Failed → Toolbox state).
+                                put("phase", workspace.phase)
                                 if (owner != null) put("owner", owner)
                             }
                         )

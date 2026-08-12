@@ -109,6 +109,49 @@ class DevSpacesRemoteEnvironment(
         }
     }
 
+    /**
+     * True if [t] (or anything in its cause chain) looks like a transient connectivity/timeout
+     * failure — the kind that a brief flaky-network or slow-API window produces and that a retry
+     * a moment later usually rides through. Deliberately conservative: a genuine error (NotFound,
+     * auth, etc.) is not matched, so it fails fast instead of retrying pointlessly.
+     */
+    private fun isTransient(t: Throwable?): Boolean {
+        var e = t
+        while (e != null) {
+            if (e is java.util.concurrent.TimeoutException ||
+                e is java.net.SocketTimeoutException ||
+                e is java.net.ConnectException
+            ) return true
+            val m = e.message?.lowercase() ?: ""
+            if ("timeout" in m || "timed out" in m || "unable to connect" in m ||
+                "connection refused" in m || "connection reset" in m
+            ) return true
+            e = e.cause
+        }
+        return false
+    }
+
+    /**
+     * Runs [op], retrying a few times with linear backoff when it fails transiently (see
+     * [isTransient]). The cluster API can be intermittently slow/unreachable, and fabric8's
+     * default per-call timeout is only ~10s, so a single blip would otherwise abort the whole
+     * connection. Non-transient failures propagate immediately.
+     */
+    private fun <T> withRetry(what: String, attempts: Int = 3, baseDelayMs: Long = 750, op: () -> T): T {
+        var lastError: Exception? = null
+        for (attempt in 1..attempts) {
+            try {
+                return op()
+            } catch (e: Exception) {
+                lastError = e
+                if (!isTransient(e) || attempt == attempts) throw e
+                logger.warn("$what failed (attempt $attempt/$attempts), retrying: ${e.message}")
+                Thread.sleep(baseDelayMs * attempt)
+            }
+        }
+        throw lastError!! // unreachable: the loop either returns or throws
+    }
+
     fun getConfig(): EnvironmentConfig = _currentConfig
 
     override fun getBeforeConnectionHooks(): List<BeforeConnectionHook> = listOf(this)
@@ -122,91 +165,113 @@ class DevSpacesRemoteEnvironment(
      * - start a workspace if needed
      * - forward a remote SSH port to a random local one, which is used by Toolbox
      * - fetch the SSH credentials from the workspace to pass to Toolbox
+     *
+     * The cluster API is reached several times here and can be intermittently slow, so the
+     * individual calls are wrapped in [withRetry]; a failure cleans up the port forward and, when
+     * it was a transient connectivity problem, is rethrown with an actionable message.
      */
     override fun beforeConnection() {
         logger.info("Running before connection hook for environment: ${initialConfig.id}")
 
-        // A previous connection attempt may have left a port forward bound (e.g. the hook
-        // succeeded but a later step in the connection failed and Toolbox retried this hook
-        // without calling afterDisconnect first). Release it before binding the same local
-        // port again, otherwise the retry fails with "Address already in use".
-        closePortForward()
-
-        val namespace = _currentConfig.tags["namespace"]
-            ?: throw IllegalStateException("Namespace not found in environment config")
-        val workspaceName = _currentConfig.name.value
-
-        val client = clientFactory.create()
-        activeClient = client
-
-
-        // Ensure workspace is up and running before establishing port forward
-        val devWorkspaces = DevWorkspaces(client, logger)
-        val workspace = devWorkspaces.get(namespace, workspaceName)
-
-        if (!workspace.running) {
-            logger.info("Workspace $workspaceName is not running (phase: ${workspace.phase}). Starting...")
-
-            val started = runBlocking {
-                devWorkspaces.startAndWait(namespace, workspaceName, timeoutSeconds = 300)
-            }
-
-            if (!started) {
-                throw IllegalStateException("Workspace $workspaceName failed to start within timeout")
-            }
-
-            logger.info("Workspace $workspaceName is now running")
-        }
-
-
-        // Establish port forwarding
-        val pod = client.pods()
-            .inNamespace(namespace)
-            .withLabel("controller.devfile.io/devworkspace_name", workspaceName)
-            .list()
-            .items
-            .firstOrNull()
-            ?: throw IllegalStateException("No pod found for workspace $workspaceName in namespace $namespace")
-
-        logger.info("Found pod: ${pod.metadata.name} for workspace: $workspaceName")
-
-        val savedPort = PortAllocator.get(initialConfig.id)
-        activePortForward = client.pods()
-            .inNamespace(namespace)
-            .withName(pod.metadata.name)
-            .portForward(_currentConfig.port, savedPort ?: 0)
-
-        if (savedPort == null) {
-            PortAllocator.save(initialConfig.id, activePortForward!!.localPort)
-        }
-
-        val localPort = activePortForward!!.localPort
-        logger.info("Port forward established: localhost:$localPort -> pod:${_currentConfig.port}")
-
-        // The local socket above is ready as soon as portForward() returns, but the relay to the
-        // pod is wired up asynchronously and isn't guaranteed to be live yet. Connecting through it
-        // too early (e.g. the SSH client right after this hook returns) can get an immediate
-        // "Connection refused" even though the target sshd has been up for a while. Confirm the
-        // tunnel actually accepts a connection before handing the port to Toolbox.
         try {
-            waitForPortForwardReady(localPort)
-        } catch (e: IllegalStateException) {
+            // A previous connection attempt may have left a port forward bound (e.g. the hook
+            // succeeded but a later step in the connection failed and Toolbox retried this hook
+            // without calling afterDisconnect first). Release it before binding the same local
+            // port again, otherwise the retry fails with "Address already in use".
             closePortForward()
-            throw e
-        }
 
+            val namespace = _currentConfig.tags["namespace"]
+                ?: throw IllegalStateException("Namespace not found in environment config")
+            val workspaceName = _currentConfig.name.value
 
-        // Read SSH credentials from container if not cached
-        if (SshCredentialsStore.get(initialConfig.id) == null) {
-            val sshKey = fetchSshKeyFromContainer(client, namespace, pod.metadata.name)
-            val username = readFileInContainer(client, namespace, pod.metadata.name, "/sshd/username").trim()
+            val client = clientFactory.create()
+            activeClient = client
 
-            if (sshKey.isNotBlank() && username.isNotBlank()) {
-                SshCredentialsStore.save(initialConfig.id, SshCredentialsStore.Credentials(sshKey, username))
-                logger.info("SSH credentials fetched from container for workspace: $workspaceName")
-            } else {
-                logger.error("Failed to fetch SSH credentials from container for workspace: $workspaceName")
+            // Ensure workspace is up and running before establishing port forward
+            val devWorkspaces = DevWorkspaces(client, logger)
+            val workspace = withRetry("Fetching workspace") { devWorkspaces.get(namespace, workspaceName) }
+
+            if (!workspace.running) {
+                logger.info("Workspace $workspaceName is not running (phase: ${workspace.phase}). Starting...")
+
+                val started = runBlocking {
+                    devWorkspaces.startAndWait(namespace, workspaceName, timeoutSeconds = 300)
+                }
+
+                if (!started) {
+                    throw IllegalStateException("Workspace $workspaceName failed to start within timeout")
+                }
+
+                logger.info("Workspace $workspaceName is now running")
             }
+
+            // Establish port forwarding
+            val pod = withRetry("Finding workspace pod") {
+                client.pods()
+                    .inNamespace(namespace)
+                    .withLabel("controller.devfile.io/devworkspace_name", workspaceName)
+                    .list()
+                    .items
+                    .firstOrNull()
+            } ?: throw IllegalStateException("No pod found for workspace $workspaceName in namespace $namespace")
+
+            logger.info("Found pod: ${pod.metadata.name} for workspace: $workspaceName")
+
+            val savedPort = PortAllocator.get(initialConfig.id)
+            activePortForward = client.pods()
+                .inNamespace(namespace)
+                .withName(pod.metadata.name)
+                .portForward(_currentConfig.port, savedPort ?: 0)
+
+            if (savedPort == null) {
+                PortAllocator.save(initialConfig.id, activePortForward!!.localPort)
+            }
+
+            val localPort = activePortForward!!.localPort
+            logger.info("Port forward established: localhost:$localPort -> pod:${_currentConfig.port}")
+
+            // The local socket above is ready as soon as portForward() returns, but the relay to the
+            // pod is wired up asynchronously and isn't guaranteed to be live yet. Connecting through it
+            // too early (e.g. the SSH client right after this hook returns) can get an immediate
+            // "Connection refused" even though the target sshd has been up for a while. Confirm the
+            // tunnel actually accepts a connection before handing the port to Toolbox.
+            try {
+                waitForPortForwardReady(localPort)
+            } catch (e: IllegalStateException) {
+                closePortForward()
+                throw e
+            }
+
+            // Read SSH credentials from container if not cached
+            if (SshCredentialsStore.get(initialConfig.id) == null) {
+                val sshKey = withRetry("Fetching SSH key") {
+                    fetchSshKeyFromContainer(client, namespace, pod.metadata.name)
+                }
+                val username = withRetry("Fetching SSH username") {
+                    readFileInContainer(client, namespace, pod.metadata.name, "/sshd/username")
+                }.trim()
+
+                if (sshKey.isNotBlank() && username.isNotBlank()) {
+                    SshCredentialsStore.save(initialConfig.id, SshCredentialsStore.Credentials(sshKey, username))
+                    logger.info("SSH credentials fetched from container for workspace: $workspaceName")
+                } else {
+                    logger.error("Failed to fetch SSH credentials from container for workspace: $workspaceName")
+                }
+            }
+        } catch (e: Exception) {
+            // Never leave a half-open port forward behind — it would make the next attempt trip
+            // over "Address already in use" or connect through a dead tunnel.
+            closePortForward()
+            // Replace fabric8's raw timeout stack trace with something actionable when the cluster
+            // API was briefly unreachable (flaky network/VPN). Toolbox shows this message in the UI.
+            if (isTransient(e)) {
+                throw IllegalStateException(
+                    "Couldn't reach the workspace's cluster API — it timed out (flaky network or VPN, " +
+                        "or the API was briefly unavailable). Please try connecting again.",
+                    e
+                )
+            }
+            throw e
         }
     }
 
@@ -221,13 +286,18 @@ class DevSpacesRemoteEnvironment(
     private fun waitForPortForwardReady(port: Int, timeoutMs: Long = 5000, retryDelayMs: Long = 200) {
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastError: java.io.IOException? = null
+        // Track whether we ever got a TCP connection through the tunnel. This lets us tell apart
+        // "the port forward never came up" from "the tunnel is fine but the remote sshd won't talk",
+        // which are very different problems to chase (local/networking vs. the workspace pod itself).
+        var everConnected = false
         while (System.currentTimeMillis() < deadline) {
             try {
                 java.net.Socket().use { socket ->
                     socket.connect(java.net.InetSocketAddress("localhost", port), 500)
+                    everConnected = true
                     socket.soTimeout = 1000
                     if (socket.getInputStream().read() == -1) {
-                        throw java.io.IOException("Port forward closed the connection before sending the SSH banner")
+                        throw java.io.IOException("remote closed the connection before sending an SSH identification banner")
                     }
                 }
                 return
@@ -236,7 +306,15 @@ class DevSpacesRemoteEnvironment(
                 Thread.sleep(retryDelayMs)
             }
         }
-        throw IllegalStateException("Port forward on localhost:$port did not become ready in time", lastError)
+        val message = if (everConnected) {
+            "The SSH server in the workspace did not send an identification banner on localhost:$port " +
+                "within ${timeoutMs}ms. The port forward is working, but sshd inside the workspace pod is " +
+                "dropping connections before authentication — it may be misconfigured or still starting up."
+        } else {
+            "The port forward on localhost:$port did not accept a connection within ${timeoutMs}ms; " +
+                "the tunnel to the workspace pod may not be established yet."
+        }
+        throw IllegalStateException(message, lastError)
     }
 
     private fun fetchSshKeyFromContainer(
@@ -244,8 +322,12 @@ class DevSpacesRemoteEnvironment(
         namespace: String,
         podName: String
     ): String {
-        // Try pre-configured key first
-        val preConfiguredKey = readFileInContainer(client, namespace, podName, "/etc/ssh/dwo_ssh_key.pub")
+        // Try the DevWorkspace operator's pre-configured key first. This must be the PRIVATE
+        // key (/etc/ssh/dwo_ssh_key) — Toolbox authenticates with it, and its public half is
+        // what the operator places in the workspace's authorized_keys. Reading the ".pub" here
+        // hands Toolbox a public key: sshd accepts the key offer but the client can't produce a
+        // signature, so auth falls through to a password prompt (which the account doesn't have).
+        val preConfiguredKey = readFileInContainer(client, namespace, podName, "/etc/ssh/dwo_ssh_key")
         if (preConfiguredKey.isNotBlank()) {
             logger.info("Using pre-configured SSH key")
             return preConfiguredKey
